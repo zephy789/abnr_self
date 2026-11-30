@@ -1,0 +1,156 @@
+# GENERATE TIME: Fri May 29 18:10:33 2026
+# CMD:
+
+# GENERATE TIME: Mon Feb  2 14:30:48 2026
+# CMD:
+
+# general settings
+name: 20260529_TBNRV0d4_fp_IMX385_60frm_slip_20lmv_dpx100_fixOc_adbx01
+model_type: LinearRawModel
+num_gpu: 1  # set num_gpu: 0 for cpu mode
+manual_seed: 0
+rep_is_removed: 0
+in_pre_en: true
+
+# dataset and data loader settings
+datasets:
+  train:
+    name: SID
+    type: LinearRawDataset
+    gt: /mnt/cephfs/datasets/AINR/c0367/02_dataset/ABNR_IMX385/2025/20250827_Dataset_for_IMX385/sid/wb_npy_addblc
+    gt2: /mnt/cephfs/datasets/AINR/c0367/02_dataset/ABNR_IMX385/20260306/noise_frm_mean_frm_SCUNet/npy/npy_scunet/
+    gt2_ratio: 0.2  # 30% probability to use gt2 data
+    bias_frame: /mnt/cephfs/datasets/AINR/c0367/02_dataset/ABNR_IMX385/20260306/dark_enlblc/npy/
+    local_patch: /mnt/cephfs/datasets/AINR/c0367/02_dataset/ABNR_IMX385/2025/20250827_Dataset_for_IMX385/sid/wb_crop_npy
+    gt_size: 256
+    use_hflip: true
+    use_rot: true
+
+    # data loader
+    num_worker_per_gpu: 6
+    batch_size_per_gpu: 6
+    dataset_enlarge_ratio: 1
+    prefetch_mode: ~
+
+    again: [82.17151796, 82.03939177, 81.63897739, 77.0148281]
+    recur_frm_num: 60
+
+    mv_mode: 0
+    addback_mode: 4
+    localmv_ratio: 1
+    local_patch_num: 2
+    add_dpc_en: 1
+    add_dp_num: 100
+    decline_range: [20, 220]  # [50, 150]
+    decline_ratio: 0.8  # 0  # 0.3
+    lq_blur_ratio: 0
+    enhance_sat_en: 1
+    enhance_detail_en: 0
+    enhance_detail_ratio: 0.3
+
+# network structures
+network_g:
+  type: TBNRV0d4_fp
+  # use_simple_hidden: false
+
+# network structures
+# network_g:
+#   type: NAFNetDeployDDTemporal
+#   img_channel: 4  # RGGB 4通道
+#   width: 16 
+#   hidden_feat_stage_ind: 1
+#   hidden_feat_chls: 32
+#   enc_blk_nums: [2, 2]  # 2层编码器
+#   middle_blk_num: 1
+#   dec_blk_nums: [2, 2]
+#   use_simple_hidden: true  # true: 使用(inp, hidden)调用; false: 使用(inp, output_pre, hidden)调用
+
+# path
+path:
+  experiments_root: /mnt/cephfs/users/c0367/01_code/Oritek-master-ABNR/training_runs
+  pretrain_network_g: null #/mnt/cephfs/users/c0367/01_code/Oritek-master-ABNR/experiments/20260417_TBNRV0d4Res_fp_IMX385_40frm_slip_20nograd_gaublch_gtreal_20lmv_dpx100_fixOc/models/net_g_48000.pth #/mnt/cephfs/users/c0367/01_code/Oritek-master-ABNR/experiments/20260415_TBNRV0d4_fp_IMX385_80frm_slip_40nograd_gaublch_gtreal_patchGainOri_re/models/net_g_24000.pth #/mnt/cephfs/users/c0367/01_code/Oritek-master-ABNR/experiments/20260414_TBNRV0d4_fp_IMX385_40frm_slip_20nograd_gaublch_gtreal_patchGain_undpc/models/net_g_22000.pth #/mnt/cephfs/users/c0367/01_code/Oritek-master-ABNR/experiments/20260409_TBNRV0d4Res_fp_IMX385_60frm_slip_unSsimMSG_dpcx100_40nograd_diffx100_gaublch/models/net_g_latest.pth #/mnt/cephfs/users/c0367/01_code/Oritek-master-ABNR/experiments/20260409_TBNRV0d4Res_fp_IMX385_60frm_slip_unSsimMSG_dpcx100_40nograd_diffx100_gaublch/models/net_g_latest.pth
+  strict_load_g: true
+  resume_state: ~
+
+# training settings
+train:
+  ema_decay: 0.999
+  val_save_freq: 40  # Save validation image every N iterations, 0 to disable
+  # TBPTT (Truncated Backpropagation Through Time) 分段反向传播
+  # slip_frm_num: 每段处理的帧数，分段独立backward + step，减少显存占用
+  #   - 默认等于recur_frm_num（全量处理，不退火）
+  #   - 设置较小值如20可显著减少显存，支持更长序列训练
+  #   - chunk间通过hidden state传递信息
+  slip_frm_num: 20
+  ngrad_num: 0
+  # TBPTT调试选项：验证修改有效性
+  # debug_save_iter: 1  # 在第1个iteration保存调试图像
+  # debug_save_batch: 0   # 保存第0个batch
+  optim_g:
+    type: Adam
+    lr: !!float 2e-5
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [8700, 17400, 26100]
+    # milestones: [4000, 8000, 12000, 16000, 20000, 240000, 28000]
+    gamma: 0.5
+
+  total_iter: 60000
+  warmup_iter: -1  # no warm up
+
+  # losses
+  pixel_opt:
+    type: NlinearBetaL1Loss
+    loss_weight: 1.0
+    reduction: mean
+
+  diff_base_opt:
+    type: FrmDiffBetaLoss
+    loss_weight: 1.0
+
+  grad_opt:
+    type: MSGBetaLoss
+    loss_weight: 0.5
+
+  # 边缘细节loss - 针对字体、格子等细节保留
+  # edge_opt:
+  #   type: EdgeDetailLoss
+  #   loss_weight: 0.3
+  #   grad_weight: 0.5
+  #   laplacian_weight: 0.3
+  #   hf_weight: 0.2
+
+  # ssim_opt:
+  #   type: SSIMLoss
+  #   loss_weight: 0.1
+  #   window_size: 11
+  # fft_opt:
+  #   type: FFTBetaLoss
+  #   loss_weight: 0.0075
+
+  # diff_base_opt:
+  #   type: FrmDiffBetaLoss
+  #   loss_weight: 3.0
+
+  # cosi_opt:
+  #   type: CosineLoss
+  #   loss_weight: 1.0
+
+  loss_weight: [0, 0, 0, 1, 1,   1, 1, 1, 1, 1]
+
+# logging settings
+logger:
+  print_freq: 4
+  save_checkpoint_freq: 1000
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~
+
+# dist training settings
+dist_params: 
+  backend: nccl
+  port: 29500

@@ -1,0 +1,308 @@
+from os import path as osp
+from torch.utils import data as data
+from torchvision.transforms.functional import normalize
+import torch
+import cv2
+import sys
+
+from data.data_util import pre_read_npy, pre_read_filename
+from utils import FileClient, imfrombytes, img2tensor, rgb2ycbcr, scandir
+from data.transforms import add_local_mv_patch_fix, enhance_sat, seq_augment, seq_random_mv_crop, augment, raw_seq_random_crop, raw_random_mv_crop, add_local_mv_patch, add_dot, add_color, add_color2, add_text, add_text2, enhance_detail_raw
+from data.raw_process import blc, sel_ns_random, inverse_wbg, pre_gen_gau, quantize, gen_poi_ns, prepare_gau_ns, inverse_wdr, gaussianblur, bright_decline, pre_read_gau, add_gau_ns, align_luma, wdr_623mode, add_defective_pixel
+from utils.registry import DATASET_REGISTRY
+import numpy as np
+import time, random
+from torch.nn import functional as F
+import matplotlib.pyplot as plot
+
+@DATASET_REGISTRY.register()
+class LinearRawDataset(data.Dataset):
+    """Read only lq images in the test phase.
+
+    Read LQ (Low Quality, e.g. LR (Low Resolution), blurry, noisy, etc).
+
+    There are two modes:
+    1. 'meta_info_file': Use meta information file to generate paths.
+    2. 'folder': Scan folders to generate paths.
+
+    Args:
+        opt (dict): Config for train datasets. It contains the following keys:
+            dataroot_lq (str): Data root path for lq.
+            meta_info_file (str): Path for meta information file.
+            io_backend (dict): IO backend type and other kwarg.
+    """
+
+    def __init__(self, opt):
+        super(LinearRawDataset, self).__init__()
+        self.opt = opt
+        self.gt_folder = opt['gt']
+        self.bias_frame_folder = opt['bias_frame']
+        self.localpatch_folder = opt['local_patch']
+        self.mv_mode = self.opt['mv_mode']
+        self.size_patch = self.opt['gt_size']
+        self.recur_frm_num = self.opt['recur_frm_num']
+        self.use_hflip = self.opt['use_hflip']
+        self.use_rot = self.opt['use_rot']
+        self.addback_mode = self.opt['addback_mode']
+        self.again = self.opt['again']
+        self.localmv_ratio = self.opt['localmv_ratio']
+        self.local_patch_num = self.opt['local_patch_num']
+        self.add_dp_num = self.opt['add_dp_num']
+        self.decline_range = self.opt['decline_range']
+        self.decline_ratio = self.opt['decline_ratio']
+        self.lq_blur_ratio = self.opt['lq_blur_ratio']
+
+        self.white_level = 4095
+        self.black_level = -4095
+
+        self.gt_set = pre_read_filename(self.gt_folder)
+        self.local_set = pre_read_filename(self.localpatch_folder)
+        self.length = len(self.gt_set)
+
+        # Load gt2 if configured
+        self.gt2_folder = opt.get('gt2', None)
+        if self.gt2_folder is not None:
+            self.gt2_set = pre_read_filename(self.gt2_folder)
+            self.gt2_ratio = opt.get('gt2_ratio', 0.3)  # default 30% probability
+        else:
+            self.gt2_set = []
+            self.gt2_ratio = 0
+
+        self.bias_set = pre_read_filename(self.bias_frame_folder)
+
+        self.enhance_sat_en = self.opt['enhance_sat_en']
+        self.enhance_detail_en = self.opt['enhance_detail_en']
+        self.enhance_detail_ratio = self.opt['enhance_detail_ratio']
+
+    def __getitem__(self, index):
+
+        # index = 494
+
+        # Determine whether to use gt2 data (30% probability)
+        use_gt2 = (len(self.gt2_set) > 0) and (random.random() < self.gt2_ratio)
+
+        if use_gt2:
+            # Use gt2 data with corresponding index (wrap around if gt2 is smaller)
+            gt2_index = index % len(self.gt2_set)
+            raw_gt = np.load(osp.join(self.gt2_folder, self.gt2_set[gt2_index])).astype('float32')
+            # gt2 has shape (1, 4, H, W) or (4, H, W), squeeze to (4, H, W)
+            if raw_gt.ndim == 3:
+                raw_gt = raw_gt.squeeze(0)
+            elif raw_gt.ndim == 4 and raw_gt.shape[0] == 1:
+                raw_gt = raw_gt.squeeze(0)
+        else:
+            raw_gt = np.load(osp.join(self.gt_folder, self.gt_set[index])).astype('float32')
+        #prepare gaussian noise
+        patch_gau_ns = prepare_gau_ns(self.bias_frame_folder, self.bias_set, self.recur_frm_num, self.size_patch)
+
+        # data augment: flip, rotation
+        raw_gt = augment(raw_gt, self.use_hflip, self.use_rot)
+
+        # enhance sat
+        if self.enhance_sat_en:
+            raw_gt = enhance_sat(raw_gt, [1,3], 0, self.white_level)
+
+        if 0:
+            cha, hei, wid = raw_gt.shape
+            rgb_gt = np.zeros((hei, wid, 3), dtype='float32')
+            rgb_gt[:,:,0] = raw_gt[0,:,:]/self.white_level
+            rgb_gt[:,:,1] = raw_gt[1,:,:]/self.white_level
+            rgb_gt[:,:,2] = raw_gt[3,:,:]/self.white_level
+
+            rgb_gt_out = np.clip((rgb_gt[:,:,::-1] **0.45) * 255, 0, 255).astype(np.uint8)
+
+            cv2.imwrite('/defaultShare/oritek_datasets/user-fs/h0256/ABNR/dump/rgb_gt_in.png', rgb_gt_out)
+
+        if self.enhance_detail_en:
+            raw_gt = enhance_detail_raw(raw_gt, detail_strength=[1, 1.5], white_level=4095, sigma=1.2, decline_ratio=self.enhance_detail_ratio)
+
+        if 0:
+            cha, hei, wid = raw_gt.shape
+            rgb_gt = np.zeros((hei, wid, 3), dtype='float32')
+            rgb_gt[:,:,0] = raw_gt[0,:,:]/self.white_level
+            rgb_gt[:,:,1] = raw_gt[1,:,:]/self.white_level
+            rgb_gt[:,:,2] = raw_gt[3,:,:]/self.white_level
+
+            rgb_gt_out = np.clip((rgb_gt[:,:,::-1] **0.45) * 255, 0, 255).astype(np.uint8)
+
+            cv2.imwrite('/defaultShare/oritek_datasets/user-fs/h0256/ABNR/dump/rgb_gt_detail.png', rgb_gt_out)
+
+        # random crop
+        patch_gt, h_step, w_step = raw_random_mv_crop(raw_gt, self.size_patch,  frm_num = self.recur_frm_num, mv_mode=self.mv_mode)
+        mv_step = np.array([h_step, w_step])
+
+        if 0:
+            frm_num, cha, hei, wid = patch_gt.shape
+            rgb_gt = np.zeros((hei, wid, 3), dtype='float32')
+            rgb_gt[:,:,0] = patch_gt[0,0]/self.white_level
+            rgb_gt[:,:,1] = patch_gt[0,1]/self.white_level
+            rgb_gt[:,:,2] = patch_gt[0,3]/self.white_level
+
+            cv2.imwrite('/defaultShare/oritek_datasets/user-fs/h0256/ABNR/dump/rgb_gt.png', (rgb_gt[:,:,::-1] **0.45) * 255)
+                # cv2.imwrite('/LocalSSD/b0250/01_code/Oritek-master-ABNR/dump/' + str(i) + '_ns.png', (patch_lq[i, 1] **0.45) * 255)
+
+        # augment green gt
+        # if random.random() > 0.5:
+        #     patch_gt[:,0] = patch_gt[:,0] * 0.5
+        #     patch_gt[:,3] = patch_gt[:,3] * 0.5
+        #     patch_gt[:,1] = patch_gt[:,1] * 2
+        #     patch_gt[:,2] = patch_gt[:,2] * 2
+
+        # local mv
+        patch_gt, addback_map = add_local_mv_patch_fix(patch_gt, self.localpatch_folder, self.local_set, self.localmv_ratio, self.local_patch_num, 0)
+
+        # addback_map_static = np.zeros(patch_gt.shape)
+        # addback_map = np.concatenate([addback_map_static, addback_map], axis=0)
+        # patch_gt = np.concatenate([patch_gt, patch_gt_lm], axis=0)
+        # patch_gau_ns = np.concatenate([patch_gau_ns, patch_gau_ns], axis=0)
+        
+
+        # inverse wb
+        patch_gt, wb_gain = inverse_wbg(patch_gt)
+        # patch_gt = np.clip(patch_gt + 447, 0, self.white_level)
+
+        # luma decline
+        #
+        patch_gt = bright_decline(patch_gt/self.white_level, max_level=self.decline_range[1]/self.white_level, min_level=self.decline_range[0]/self.white_level, decline_ratio=self.decline_ratio)
+        # # patch_gt = np.clip(np.floor(patch_gt *self.white_level +0.5), 0, self.white_level)
+        patch_gt = np.clip(np.floor((patch_gt) *self.white_level +0.5), self.black_level, self.white_level)
+
+        patch_poi_ns = gen_poi_ns(patch_gt, self.again)
+        patch_poi_ns = np.clip(patch_poi_ns, self.black_level, self.white_level)
+
+        # ns_gau = np.zeros((self.recur_frm_num, 4, self.size_patch, self.size_patch), dtype='float32')
+        patch_lq = add_gau_ns(patch_poi_ns, patch_gau_ns, offset_gau=0, black_level=self.black_level, white_level=self.white_level)
+        
+        # ########## gau_bl####################
+        # patch_lq = patch_poi_ns + patch_gau_ns
+        # patch_ns = np.clip(patch_lq, self.black_level, self.white_level)
+        # patch_gt = patch_gt + np.mean(patch_gau_ns)
+
+        patch_gt = patch_gt / self.white_level
+        patch_lq = patch_lq / self.white_level
+
+        if np.mean(patch_gt[:,0]) > 0.000001 :
+            patch_gt[:,0] = patch_gt[:,0] * (np.mean(patch_lq[:,0]) / np.mean(patch_gt[:,0]))
+        if np.mean(patch_gt[:,1]) > 0.000001 :
+            patch_gt[:,1] = patch_gt[:,1] * (np.mean(patch_lq[:,1]) / np.mean(patch_gt[:,1]))
+        if np.mean(patch_gt[:,2]) > 0.000001 :
+            patch_gt[:,2] = patch_gt[:,2] * (np.mean(patch_lq[:,2]) / np.mean(patch_gt[:,2]))
+        if np.mean(patch_gt[:,3]) > 0.000001 :
+            patch_gt[:,3] = patch_gt[:,3] * (np.mean(patch_lq[:,3]) / np.mean(patch_gt[:,3]))
+
+        patch_ns = patch_lq - patch_gt
+
+        if self.addback_mode == 0:
+            addback_map[np.where(addback_map < 0.2)] = 0.2
+        elif self.addback_mode == 3:
+            addback_map[np.where(addback_map < 0.1)] = 0.1
+        elif self.addback_mode == 4:
+            # 模式4：全局值从1开始每帧下降0.05，下降到0.1为止
+            # 在全局值基础上叠加add_local_mv_patch_fix算出的addback_map
+            frm_num = addback_map.shape[0]
+            global_addback = np.zeros_like(addback_map)
+            for j in range(frm_num):
+                # 从1.0开始，每帧下降0.05，下限为0.1
+                global_value = max(1.0 - j * 0.05, 0.1)
+                global_addback[j] = global_value
+            # 叠加局部运动patch的addback_map
+            addback_map = global_addback # + addback_map
+            # 限制最大值不超过1
+            addback_map = np.clip(addback_map, 0, 1)
+
+        patch_gt = patch_gt * (1 - addback_map) + patch_lq * addback_map
+
+        if 0:
+            if self.addback_mode == 0:
+                patch_gt[0] = patch_gt[0]*0 + patch_lq[0]*1
+                patch_gt[1] = patch_gt[1]*0.20 + patch_lq[1]*0.80
+                patch_gt[2] = patch_gt[2]*0.40 + patch_lq[2]*0.60
+                patch_gt[3] = patch_gt[3]*0.60 + patch_lq[3]*0.40
+                patch_gt[4:] = patch_gt[4:]*0.80 + patch_lq[4:]*0.20
+            elif self.addback_mode == 1:
+                patch_gt[0] = patch_gt[0]*0 + patch_lq[0]*1
+                patch_gt[1] = patch_gt[1]*0.20 + patch_lq[1]*0.80
+                patch_gt[2] = patch_gt[2]*0.40 + patch_lq[2]*0.60
+                patch_gt[3] = patch_gt[3]*0.60 + patch_lq[3]*0.40
+                patch_gt[4] = patch_gt[4]*0.80 + patch_lq[4]*0.20
+                patch_gt[5:] = patch_gt[5:]*0.85 + patch_lq[5:]*0.15
+            elif self.addback_mode == 3:
+                patch_gt[0] = patch_gt[0]*0 + patch_lq[0]*1
+                patch_gt[1] = patch_gt[1]*0.20 + patch_lq[1]*0.80
+                patch_gt[2] = patch_gt[2]*0.40 + patch_lq[2]*0.60
+                patch_gt[3] = patch_gt[3]*0.60 + patch_lq[3]*0.40
+                patch_gt[4] = patch_gt[4]*0.80 + patch_lq[4]*0.20
+                patch_gt[5:] = patch_gt[5:]*0.95 + patch_lq[5:]*0.05
+            elif self.addback_mode == 4:
+                patch_gt[0] = patch_gt[0]*0 + patch_lq[0]*1
+                patch_gt[1] = patch_gt[1]*0.50 + patch_lq[1]*0.50
+                patch_gt[2:] = patch_gt[2:]*0.85 + patch_lq[2:]*0.15
+            elif self.addback_mode == 5:
+                patch_gt[0] = patch_gt[0]*0 + patch_lq[0]*1
+                patch_gt[1] = patch_gt[1]*0.50 + patch_lq[1]*0.50
+                patch_gt[2] = patch_gt[2]*0.80 + patch_lq[2]*0.20
+                patch_gt[3] = patch_gt[3]*0.88 + patch_lq[3]*0.12
+                patch_gt[4] = patch_gt[4]*0.89 + patch_lq[4]*0.11
+                patch_gt[5:] = patch_gt[5:]*0.90 + patch_lq[5:]*0.10
+            elif self.addback_mode == 6:
+                patch_gt[0] = patch_gt[0]*0 + patch_lq[0]*1
+                patch_gt[1] = patch_gt[1]*0.50 + patch_lq[1]*0.50
+                patch_gt[2:] = patch_gt[2:]*0.80 + patch_lq[2:]*0.20
+            elif self.addback_mode == 7:
+                patch_gt = patch_gt*0.80 + patch_lq*0.20
+
+        # blur lq
+        patch_lq_clean = patch_lq - patch_ns
+        blur_ratio = self.lq_blur_ratio
+        for i in range(self.recur_frm_num):
+            patch_lq_clean[i, 0] = cv2.GaussianBlur(patch_lq_clean[i, 0], (5,5), 0) * blur_ratio + patch_lq_clean[i, 0] * (1-blur_ratio)
+            patch_lq_clean[i, 1] = cv2.GaussianBlur(patch_lq_clean[i, 1], (5,5), 1) * blur_ratio + patch_lq_clean[i, 1] * (1-blur_ratio)
+            patch_lq_clean[i, 2] = cv2.GaussianBlur(patch_lq_clean[i, 2], (5,5), 2) * blur_ratio + patch_lq_clean[i, 2] * (1-blur_ratio)
+            patch_lq_clean[i, 3] = cv2.GaussianBlur(patch_lq_clean[i, 3], (5,5), 3) * blur_ratio + patch_lq_clean[i, 3] * (1-blur_ratio)
+        patch_lq = patch_lq_clean + patch_ns
+
+        # add defective pixel to lq
+        # patch_lq = add_defective_pixel(patch_lq, dp_num = 100, add_times = self.add_dp_num//100)
+        # patch_lq, patch_gt = add_defective_pixel(patch_lq, patch_gt, dp_num = 100, add_times = self.add_dp_num//100)
+
+        if 0:
+            for i in range(self.recur_frm_num):
+                cv2.imwrite('/LocalSSD/b0250/01_code/Oritek-master-ABNR/dump/addback_map' + str(i).zfill(2) + '.png', addback_map[i,0] * 255)
+
+        if 0:
+            frm_num, cha, hei, wid = patch_gt.shape
+            rgb_gt = np.zeros((hei, wid, 3), dtype='float32')
+            rgb_lq = np.zeros((hei, wid, 3), dtype='float32')
+            rgb_gt[:,:,0] = patch_gt[8,0]
+            rgb_gt[:,:,1] = patch_gt[8,1]
+            rgb_gt[:,:,2] = patch_gt[8,3]
+            rgb_lq[:,:,0] = patch_lq[8,0]
+            rgb_lq[:,:,1] = patch_lq[8,1]
+            rgb_lq[:,:,2] = patch_lq[8,3]
+            cv2.imwrite('/LocalSSD/b0250/01_code/Oritek-master-ABNR/dump/rgb_gt.png', (rgb_gt[:,:,::-1] **0.45) * 255)
+            cv2.imwrite('/LocalSSD/b0250/01_code/Oritek-master-ABNR/dump/rgb_lq.png', (rgb_lq[:,:,::-1] **0.45) * 255)
+
+        # patch_gt = patch_gt * wb_gain
+        # patch_gt = np.clip(patch_gt, 0, None)
+
+        
+        patch_gt = np.clip(patch_gt+447/4095, 0, 1)
+        patch_lq = np.clip(patch_lq+447/4095, 0, 1)
+        # patch_gt = np.clip(patch_gt, 0, 1)
+        # patch_lq = np.clip(patch_lq, 0, 1)
+
+        # patch_gt_st, patch_gt = np.split(patch_gt, 2, axis=0)
+        # patch_lq_st, patch_lq = np.split(patch_lq, 2, axis=0)
+
+        patch_gt_tr = torch.from_numpy(patch_gt.astype(np.float32))
+        patch_lq_tr = torch.from_numpy(patch_lq.astype(np.float32))
+        # patch_gt_st_tr = torch.from_numpy(patch_gt_st.astype(np.float32))
+        # patch_lq_st_tr = torch.from_numpy(patch_lq_st.astype(np.float32))
+        mv_step = torch.from_numpy(mv_step.astype(np.float32))
+        wb_gain = torch.from_numpy(wb_gain.astype(np.float32))
+
+        return {'gt': patch_gt_tr, 'lq':patch_lq_tr,  'mv':mv_step, 'wbg':wb_gain}
+        # return {'gt': patch_gt_tr, 'lq':patch_lq_tr, 'gt_st': patch_gt_st_tr, 'lq_st':patch_lq_st_tr,  'mv':mv_step, 'wbg':wb_gain}
+
+    def __len__(self):
+        return self.length #self.real_num #

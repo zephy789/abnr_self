@@ -1,0 +1,69 @@
+version: 1
+
+# Adapted from Distiller_fix_w8f8_percentile.yaml for the current TBNRV0d4 deconvolution
+# form of the 20260730 TBNRV0d4_fp net_g_latest checkpoint.
+quantizers:
+  dorefa_quantizer:
+    class: DorefaQuantizer
+    bits_weights: 8
+    bits_activations: 8
+    clip_val: 1.0
+    weight_percentile: 0.999
+    overrides:
+      inc_c.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      dconv0_c.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      conv2.4.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      conv3.0.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      conv3.4.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      conv4.0.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      conv4.1.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      conv4.2.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      conv4.3.act:
+        bits_weights: null
+        bits_activations: 16
+        clip_val: 1.0
+      conv4.0.conv_a:
+        weight_percentile: 0.99
+      conv4.1.conv_a:
+        weight_percentile: 0.99
+      conv4.2.conv_a:
+        weight_percentile: 0.99
+      conv4.3.conv_a:
+        weight_percentile: 0.99
+      outc.conv:
+        weight_percentile: 0.99
+      act:
+        bits_weights: null
+        bits_activations: null
+        clip_val: null
+
+policies:
+  - quantizer:
+      instance_name: dorefa_quantizer
+    starting_epoch: 0
+    ending_epoch: 300
+    frequency: 1

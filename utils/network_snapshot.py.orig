@@ -1,0 +1,139 @@
+import ast
+import hashlib
+import importlib
+import json
+import os
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from utils.dist_util import master_only
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def _snapshot_files(archs_root):
+    files = []
+    tree_digest = hashlib.sha256()
+    for path in sorted(p for p in archs_root.rglob('*') if p.is_file()):
+        relative_path = path.relative_to(archs_root)
+        if ('__pycache__' in relative_path.parts or
+                path.suffix in ('.pyc', '.pyo')):
+            continue
+        relative = relative_path.as_posix()
+        checksum = _sha256(path)
+        size = path.stat().st_size
+        files.append({'path': relative, 'size': size, 'sha256': checksum})
+        tree_digest.update(relative.encode('utf-8'))
+        tree_digest.update(b'\0')
+        tree_digest.update(checksum.encode('ascii'))
+        tree_digest.update(b'\n')
+    return files, tree_digest.hexdigest()
+
+@master_only
+def backup_network_code(network_opt, experiments_root):
+    """Create an immutable snapshot of the complete archs package."""
+    code_root = Path(__file__).resolve().parents[1]
+    source_archs = code_root / 'archs'
+    snapshot_root = Path(experiments_root) / 'network_code'
+    snapshot_archs = snapshot_root / 'archs'
+    manifest_path = snapshot_root / 'manifest.json'
+
+    if snapshot_archs.is_dir() and manifest_path.is_file():
+        with manifest_path.open('r', encoding='utf-8') as file:
+            manifest = json.load(file)
+        return {
+            'status': 'preserved',
+            'path': str(snapshot_root),
+            'file_count': len(manifest.get('files', [])),
+            'tree_sha256': manifest.get('tree_sha256')
+        }
+    if snapshot_root.exists():
+        raise RuntimeError(
+            f'Incomplete network snapshot already exists: {snapshot_root}')
+
+    temporary = snapshot_root.with_name(
+        f'.{snapshot_root.name}.tmp.{os.getpid()}')
+    if temporary.exists():
+        shutil.rmtree(temporary)
+
+    try:
+        shutil.copytree(
+            source_archs,
+            temporary / 'archs',
+            ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo'))
+        files, tree_checksum = _snapshot_files(temporary / 'archs')
+        manifest = {
+            'format_version': 1,
+            'created_at': datetime.now().astimezone().isoformat(),
+            'network_g': dict(network_opt or {}),
+            'network_type': (network_opt or {}).get('type'),
+            'source_archs': str(source_archs),
+            'snapshot_archs': 'archs',
+            'file_count': len(files),
+            'tree_sha256': tree_checksum,
+            'files': files
+        }
+        with (temporary / 'manifest.json').open('w', encoding='utf-8') as file:
+            json.dump(manifest, file, indent=2, ensure_ascii=True)
+        temporary.replace(snapshot_root)
+    except Exception:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+        raise
+
+    return {
+        'status': 'created',
+        'path': str(snapshot_root),
+        'file_count': len(files),
+        'tree_sha256': tree_checksum
+    }
+
+def resolve_network_code_snapshot(opt):
+    """Resolve an explicit snapshot or infer one from the checkpoint path."""
+    path_opt = opt.get('path', {})
+    explicit = path_opt.get('network_code')
+    if explicit:
+        snapshot_root = Path(explicit).expanduser().resolve()
+        if snapshot_root.name == 'archs':
+            snapshot_root = snapshot_root.parent
+        if not (snapshot_root / 'archs' / '__init__.py').is_file():
+            raise FileNotFoundError(
+                f'Invalid network_code snapshot: {snapshot_root}')
+        return snapshot_root, 'explicit'
+
+    checkpoint = (path_opt.get('pretrain_network_g') or
+                  path_opt.get('pretrain_network_g_model'))
+    if checkpoint:
+        checkpoint = Path(checkpoint).expanduser().resolve()
+        candidate = checkpoint.parent.parent / 'network_code'
+        if (candidate / 'archs' / '__init__.py').is_file():
+            return candidate, 'checkpoint'
+    return None, None
+
+def activate_network_code_snapshot(opt):
+    """Put the archived archs package first on sys.path before model import."""
+    snapshot_root, source = resolve_network_code_snapshot(opt)
+    if snapshot_root is None:
+        return None
+
+    loaded_archs = [
+        name for name in sys.modules
+        if name == 'archs' or name.startswith('archs.')]
+    if loaded_archs:
+        raise RuntimeError(
+            'Network code snapshot must be activated before importing archs. '
+            f'Already loaded: {loaded_archs[:5]}')
+
+    snapshot_path = str(snapshot_root)
+    if snapshot_path in sys.path:
+        sys.path.remove(snapshot_path)
+    sys.path.insert(0, snapshot_path)
+    sys.dont_write_bytecode = True
+    importlib.invalidate_caches()
+    return {'path': snapshot_path, 'source': source}
